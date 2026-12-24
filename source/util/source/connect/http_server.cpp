@@ -40,6 +40,9 @@ constexpr int kHeadSec = 10;    /* the whole head, from its first byte */
 constexpr int kBodySec = 15;    /* a JSON body */
 constexpr int kStreamSec = 10;  /* each chunk of a streamed body */
 constexpr size_t kStackSize = 256 * 1024;
+constexpr int kAcceptPollMs = 100;
+constexpr int kSleptMs = 3000;       /* one accept poll that took this long: the console slept */
+constexpr int kRelistenMs = 1000;    /* between tries to open a new listener */
 
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL;
@@ -279,12 +282,35 @@ void set_socket_options(int fd) {
 #endif
 }
 
-void accept_one(int ls) {
+/* A listening socket on `port`; -1 with the reason in *err. */
+int open_listener(int port, int *err) {
+  const int ls = socket(AF_INET, SOCK_STREAM, 0);
+  if (ls < 0) {
+    *err = errno;
+    return -1;
+  }
+  const int one = 1;
+  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  if (bind(ls, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(ls, 16) != 0) {
+    *err = errno ? errno : EIO;
+    close(ls);
+    return -1;
+  }
+  return ls;
+}
+
+/* False when the listening socket itself is broken (rest mode aborts it). */
+bool accept_one(int ls) {
   sockaddr_in peer{};
   socklen_t peer_len = sizeof(peer);
   const int fd = accept(ls, reinterpret_cast<sockaddr *>(&peer), &peer_len);
   if (fd < 0)
-    return;
+    return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == EMFILE ||
+           errno == ENFILE || errno == ENOBUFS || errno == ENOMEM;
   set_socket_options(fd);
   int slot = -1;
   {
@@ -302,7 +328,7 @@ void accept_one(int ls) {
         "{\"error\":{\"code\":\"server_busy\",\"message\":\"Too many connections\"}}";
     send(fd, kBusy, sizeof(kBusy) - 1, kSendFlags | MSG_DONTWAIT);
     close(fd);
-    return;
+    return true;
   }
   ConnArgs *a = new ConnArgs{fd, slot, ""};
   inet_ntop(AF_INET, &peer.sin_addr, a->ip, sizeof(a->ip));
@@ -322,10 +348,12 @@ void accept_one(int ls) {
     close(fd);
     delete a;
   }
+  return true;
 }
 
 void *accept_thread(void *arg) {
   const int port = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  Clock::time_point retry_at{}; /* the next try while there is no listener */
   for (;;) {
     int ls;
     {
@@ -334,12 +362,35 @@ void *accept_thread(void *arg) {
         break;
       ls = server.listen;
     }
+    if (ls < 0) {
+      int err = 0;
+      if (Clock::now() < retry_at || (ls = open_listener(port, &err)) < 0) {
+        if (err != 0)
+          retry_at = Clock::now() + std::chrono::milliseconds(kRelistenMs);
+        usleep(kAcceptPollMs * 1000);
+        continue;
+      }
+      std::lock_guard<std::mutex> g(server.mu);
+      server.listen = ls;
+      LOG_INFO("[connect] server listening on port %d again", port);
+      continue; /* the stop flag may have been set meanwhile */
+    }
     pollfd p{ls, POLLIN, 0};
-    if (poll(&p, 1, 100) > 0 && (p.revents & POLLIN))
-      accept_one(ls);
+    const auto before = Clock::now();
+    const int ready = poll(&p, 1, kAcceptPollMs);
+    bool ok = Clock::now() - before < std::chrono::milliseconds(kSleptMs);
+    if (ready > 0 && ok)
+      ok = (p.revents & POLLIN) ? accept_one(ls) : false;
+    if (!ok) {
+      LOG_WARN("[connect] listener on port %d lost; opening a new one", port);
+      std::lock_guard<std::mutex> g(server.mu);
+      close(ls);
+      server.listen = -1;
+    }
   }
   std::lock_guard<std::mutex> g(server.mu);
-  close(server.listen);
+  if (server.listen >= 0)
+    close(server.listen);
   server.listen = -1;
   server.accept_live = false;
   LOG_INFO("[connect] server on port %d stopped", port);
@@ -411,20 +462,10 @@ int server_start(int port) {
   std::lock_guard<std::mutex> g(server.mu);
   if (server.accept_live)
     return EBUSY;
-  const int ls = socket(AF_INET, SOCK_STREAM, 0);
+  int err = 0;
+  const int ls = open_listener(port, &err);
   if (ls < 0)
-    return errno;
-  const int one = 1;
-  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  addr.sin_port = htons(static_cast<uint16_t>(port));
-  if (bind(ls, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(ls, 16) != 0) {
-    const int err = errno;
-    close(ls);
-    return err ? err : EIO;
-  }
+    return err;
   server.listen = ls;
   server.stop = false;
   pthread_t thr;

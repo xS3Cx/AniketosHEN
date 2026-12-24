@@ -710,6 +710,46 @@ int test_server() {
   return 0;
 }
 
+/* The listening socket of this process on `port`, -1 when there is none. */
+int listener_fd(int port) {
+  for (int fd = 3; fd < 256; ++fd) {
+    int on = 0;
+    socklen_t len = sizeof(on);
+    sockaddr_in a{};
+    socklen_t alen = sizeof(a);
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &len) == 0 && on &&
+        getsockname(fd, reinterpret_cast<sockaddr *>(&a), &alen) == 0 &&
+        ntohs(a.sin_port) == port)
+      return fd;
+  }
+  return -1;
+}
+
+/* Rest mode breaks the listening socket: the server must open a new one by
+   itself, every time, and still stop cleanly. */
+int test_relisten() {
+  int port = 0;
+  TEST_ASSERT_EQ_INT(0, start_server(port));
+  for (int round = 0; round < 2; ++round) {
+    const int ls = listener_fd(port);
+    TEST_ASSERT_TRUE(ls >= 0);
+    TEST_ASSERT_EQ_INT(0, shutdown(ls, SHUT_RDWR));
+    bool back = false;
+    for (int i = 0; i < 60 && !back; ++i) {
+      usleep(50 * 1000);
+      const int fd = dial(port);
+      if (fd >= 0) {
+        back = true;
+        close(fd);
+      }
+    }
+    TEST_ASSERT_TRUE(back);
+  }
+  TEST_ASSERT_TRUE(server_stop());
+  TEST_ASSERT_TRUE(listener_fd(port) < 0);
+  return 0;
+}
+
 } // namespace
 
 extern "C" int test_connect_http_suite(void) {
@@ -724,5 +764,6 @@ extern "C" int test_connect_http_suite(void) {
   failures += onion_test_run("connect_http_static", test_static);
   failures += onion_test_run("connect_http_sse_ring", test_sse_ring);
   failures += onion_test_run("connect_http_server", test_server);
+  failures += onion_test_run("connect_http_relisten", test_relisten);
   return failures;
 }
