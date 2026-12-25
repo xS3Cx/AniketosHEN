@@ -58,6 +58,32 @@ int mapCodeCaveCommon(pid_t pid, uint64_t addr, size_t len) {
   return 0;
 }
 
+/* Non-faulting XOM probe. mdbg_copyout is the one memory primitive that does
+ * not fault on an enforced execute-only page -- it simply leaves the
+ * destination buffer untouched. Two independent sentinel fills rule out the
+ * rare case of real code bytes equalling a single sentinel pattern. Returns
+ * true if .text at addr is actually readable (decrypted/FSELF dump, or retail
+ * code with kstuff noxo live), false if it is enforced execute-only, in which
+ * case a kernel-direct-map read/write would SYSTEM_XO_VIOLATION / kernel-panic
+ * the console. */
+bool execReadableMdbg(pid_t pid, uint64_t addr) {
+  uint8_t a[16], b[16];
+
+  std::memset(a, 0xA5, sizeof(a));
+  mdbg_copyout(pid, static_cast<intptr_t>(addr), a, sizeof(a));
+  for (size_t i = 0; i < sizeof(a); ++i)
+    if (a[i] != 0xA5)
+      return true;
+
+  std::memset(b, 0x5A, sizeof(b));
+  mdbg_copyout(pid, static_cast<intptr_t>(addr), b, sizeof(b));
+  for (size_t i = 0; i < sizeof(b); ++i)
+    if (b[i] != 0x5A)
+      return true;
+
+  return false; /* untouched under both sentinels -> enforced XOM */
+}
+
 class MdbgBackend final : public IMemoryBackend {
 public:
   int read(pid_t pid, uint64_t addr, void *buf, size_t len) override {
@@ -81,6 +107,11 @@ public:
   }
   int mapCodeCave(pid_t pid, uint64_t addr, size_t len) override {
     return mapCodeCaveCommon(pid, addr, len);
+  }
+  bool execReadable(pid_t pid, uint64_t addr) override {
+    /* DMAP read/write of enforced execute-only .text kernel-panics; gate on the
+     * non-faulting mdbg probe so the applier can refuse instead. */
+    return execReadableMdbg(pid, addr);
   }
 };
 

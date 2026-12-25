@@ -194,6 +194,33 @@ int CheatApplier::toggle(const game_context_t &game, onion_cheat_file_t &file,
       util_find_module(pid, "libScePs2EmuMenuDialog.sprx", &ps2) == 0;
   const uint64_t base = mod.sections[0].vaddr;
 
+  /* XOM safety gate (FW 14.xx retail execute-only .text without kstuff/noxo).
+   * On FW >= 8.40 the kernel-direct-map backend reads/writes code through the
+   * direct map; on an enforced execute-only page that raises
+   * SYSTEM_XO_VIOLATION and instantly kernel-panics the console -- the reported
+   * "panic when enabling cheats on retail games without kstuff". fixMasterCode
+   * and the snapshot read below both touch .text, so probe once here, before
+   * anything reads or writes code, using the backend's non-faulting probe.
+   * Data (absolute) and PS2 patches target data memory and are exempt. */
+  if (!is_ps2) {
+    bool touches_code = false;
+    for (size_t i = 0; i < entry.patch_count; ++i) {
+      if (!entry.patches[i].absolute) {
+        touches_code = true;
+        break;
+      }
+    }
+    if (touches_code && !backend->execReadable(pid, base)) {
+      LOG_WARN("[Cheat] '%s' refused: target .text is execute-only (XOM) and "
+               "kstuff/noxo is not active; patching would kernel-panic",
+               entry.name);
+      status = std::string(entry.name) +
+               ": game code is execute-only (XOM). Load kstuff (noxo) before "
+               "enabling cheats on retail games.";
+      return -1;
+    }
+  }
+
   if (file.master_code_id < 0 &&
       (containsToken(entry.name, "Master Code") ||
        containsToken(entry.name, "Mastercode"))) {
